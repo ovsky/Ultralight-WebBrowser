@@ -185,6 +185,8 @@ public:
   void OnDrmDetected(const JSObject &obj, const JSArgs &args);
 
 protected:
+  void InstallNetworkMonitor(View *target_view);
+
   UI *ui_;
   RefPtr<Overlay> overlay_;
   RefPtr<Overlay> inspector_overlay_;

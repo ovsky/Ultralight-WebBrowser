@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.8)
+cmake_minimum_required(VERSION 3.13)
 if(APPLE)
 	project(UltralightWebBrowser LANGUAGES CXX OBJCXX)
 	set(CMAKE_OBJCXX_STANDARD 17)
@@ -37,9 +37,33 @@ function(add_app NAME)
 	endif()
 
 	if(MSVC)
-		target_compile_options(${NAME} PRIVATE /GR-)
+		target_compile_options(${NAME} PRIVATE
+			/GR-
+			/MP
+			$<$<CONFIG:Release>:/O2 /Oi /Ot /GL /Gy /Gw /GF /DNDEBUG>
+		)
+		target_link_options(${NAME} PRIVATE
+			$<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /DEBUG:NONE>
+		)
 	else()
-		target_compile_options(${NAME} PRIVATE -fno-rtti)
+		target_compile_options(${NAME} PRIVATE
+			-fno-rtti
+			$<$<CONFIG:Release>:-O3 -flto=auto -ffunction-sections -fdata-sections -fvisibility=hidden -fvisibility-inlines-hidden -fomit-frame-pointer -pipe -DNDEBUG>
+		)
+		if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+			target_compile_options(${NAME} PRIVATE
+				$<$<CONFIG:Release>:-march=x86-64-v2 -mtune=generic -fno-plt>
+			)
+		endif()
+		if(UNIX AND NOT APPLE)
+			target_link_options(${NAME} PRIVATE
+				$<$<CONFIG:Release>:-flto=auto -Wl,--gc-sections -Wl,--as-needed -Wl,-O2 -Wl,--hash-style=gnu -Wl,-s>
+			)
+		elseif(APPLE)
+			target_link_options(${NAME} PRIVATE
+				$<$<CONFIG:Release>:-flto=auto -Wl,-dead_strip>
+			)
+		endif()
 	endif()
 
 	find_library(APP_CORE_LIB NAMES AppCore PATHS "${ULTRALIGHT_SDK_ROOT}/lib" "${ULTRALIGHT_SDK_ROOT}/bin" NO_DEFAULT_PATH)
@@ -179,9 +203,9 @@ endif()
  # Unit test for utils
  enable_testing()
 
- # Only build tests in environments where linking to the Ultralight
+ # Only build tests when BUILD_TESTING is enabled and linking to the Ultralight
  # libraries is supported.
- if(NOT (WIN32 AND NOT MSVC))
+ if(BUILD_TESTING AND NOT (WIN32 AND NOT MSVC))
 	 include(FetchContent)
 	 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 	 FetchContent_Declare(

@@ -6,6 +6,8 @@
 #include "AdBlocker.h"
 #include "PasswordManager.h"
 #include "BookmarkStore.h"
+#include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <string>
 #include <cstdio>
@@ -108,6 +110,9 @@ void Tab::ToggleInspector()
       iv->set_download_listener(ui_->download_manager());
       iv->LoadURL("file:///quick-inspector.html");
     }
+    // Lazily attach fetch/XHR monitor when Quick Inspector is opened
+    if (view())
+      InstallNetworkMonitor(view().get());
   }
   else
   {
@@ -115,6 +120,8 @@ void Tab::ToggleInspector()
     {
       inspector_overlay_->Show();
       inspector_overlay_->Focus();
+      if (view())
+        InstallNetworkMonitor(view().get());
       // Ensure layout updates so inspector sits below content
       Resize(container_width_, container_height_);
     }
@@ -228,10 +235,18 @@ void Tab::OnChangeCursor(View *caller, Cursor cursor)
 
 void Tab::OnAddConsoleMessage(View *caller, const ConsoleMessage &msg)
 {
-  // Log console messages to stderr for debugging
+  const bool inspector_visible = (inspector_overlay_ && !inspector_overlay_->is_hidden() && inspector_overlay_->view());
+#ifdef NDEBUG
+  // In release builds, skip all string conversions and stderr I/O when Quick Inspector is closed
+  if (!inspector_visible)
+    return;
+#endif
+
   String smsg = msg.message();
   auto u = smsg.utf8();
   std::string m = u.data() ? u.data() : "";
+
+#ifndef NDEBUG
   auto src = msg.source_id().utf8();
   std::string source = src.data() ? src.data() : "";
 
@@ -254,17 +269,15 @@ void Tab::OnAddConsoleMessage(View *caller, const ConsoleMessage &msg)
     break;
   }
   std::fprintf(stderr, "[CONSOLE:%s] %s (line %u, %s)\n", level_str, m.c_str(), msg.line_number(), source.c_str());
+#endif
 
   // Forward console messages to Quick Inspector if visible
-  if (inspector_overlay_ && !inspector_overlay_->is_hidden())
+  if (inspector_visible)
   {
     auto iv = inspector_overlay_->view();
-    if (iv)
-    {
-      // Minimal escaping for safe JS string literal
-      std::string js = std::string("(function(m){ if(window.__qi && __qi.onConsole){ __qi.onConsole({message:m}); } })(\"") + util::EscapeJsStringLiteral(m) + "\")";
-      iv->EvaluateScript(String(js.c_str()), nullptr);
-    }
+    // Minimal escaping for safe JS string literal
+    std::string js = std::string("(function(m){ if(window.__qi && __qi.onConsole){ __qi.onConsole({message:m}); } })(\"") + util::EscapeJsStringLiteral(m) + "\")";
+    iv->EvaluateScript(String(js.c_str()), nullptr);
   }
 }
 
@@ -763,42 +776,18 @@ void Tab::OnDOMReady(View *caller, uint64_t frame_id, bool is_main_frame, const 
   if (is_main_frame)
     caller->EvaluateScript(script, nullptr);
 
-  // Lightweight network monitor (fetch / XHR)
-  if (is_main_frame)
+  // Inject lightweight network monitor only when Quick Inspector is open or DRM license detection is active
+  if (is_main_frame && ((inspector_overlay_ && !inspector_overlay_->is_hidden()) ||
+                        (ui_ && ui_->settings_.enable_drm_webview && ui_->settings_.drm_license_detection)))
   {
-    RefPtr<JSContext> ctx = caller->LockJSContext();
-    SetJSContext(ctx->ctx());
-    JSObject global = JSGlobalObject();
-    global["NativeNetworkEvent"] = BindJSCallback(&Tab::OnNetworkEvent);
-    const char *netPatch = R"JS((function(){
-      if (window.__ul_net_patched) return; window.__ul_net_patched = true;
-      function now(){ return Date.now(); }
-      function report(o){ try{ if(window.NativeNetworkEvent) window.NativeNetworkEvent(JSON.stringify(o)); }catch(e){} }
-      var ofetch = window.fetch;
-      if (ofetch) {
-        window.fetch = function(input, init){
-          var start = now();
-          var url = (typeof input==='string') ? input : ((input && input.url) || '');
-          return ofetch.apply(this, arguments).then(function(resp){
-            try{ report({type:'fetch', url:url, status: resp.status, ok: !!resp.ok, time: now()-start}); }catch(e){}
-            return resp; });
-        };
-      }
-      var xo = XMLHttpRequest.prototype.open, xs = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.open = function(method, url){ this.__ul = {m:method,u:url,s:0}; return xo.apply(this, arguments); };
-      XMLHttpRequest.prototype.send = function(){
-        var self=this; self.__ul.s = now();
-        self.addEventListener('loadend', function(){ try{ report({type:'xhr', url:(self.__ul && self.__ul.u)||'', status:self.status, time: now()-self.__ul.s}); }catch(e){} });
-        return xs.apply(this, arguments);
-      };
-    })())JS";
-    caller->EvaluateScript(netPatch, nullptr);
+    InstallNetworkMonitor(caller);
   }
 
   // Inject extension scripts for matching URLs (only for non-internal pages)
   if (is_main_frame)
   {
-    // Inject EME/DRM detection script
+    // Inject EME/DRM detection script only when DRM WebView is enabled
+    if (ui_ && ui_->settings_.enable_drm_webview)
     {
       RefPtr<JSContext> ctx = caller->LockJSContext();
       SetJSContext(ctx->ctx());
@@ -809,37 +798,17 @@ void Tab::OnDOMReady(View *caller, uint64_t frame_id, bool is_main_frame, const 
         if (window.__ul_eme_detection_installed) return;
         window.__ul_eme_detection_installed = true;
 
-        // Store original requestMediaKeySystemAccess
         var originalRequestMediaKeySystemAccess = navigator.requestMediaKeySystemAccess;
         if (originalRequestMediaKeySystemAccess) {
           navigator.requestMediaKeySystemAccess = function(keySystem, supportedConfigurations) {
-            // Report DRM detection to native
             if (window.NativeDrmDetected) {
               var url = window.location.href;
               var tabId = (window.__ul && window.__ul.tabId) || 0;
               window.NativeDrmDetected(url, keySystem, tabId);
             }
-            // Call original function
             return originalRequestMediaKeySystemAccess.apply(this, arguments);
           };
         }
-
-        // Also check if EME is already being used by checking for media elements with encrypted content
-        function checkForEncryptedMedia() {
-          var mediaElements = document.querySelectorAll('video, audio');
-          for (var i = 0; i < mediaElements.length; i++) {
-            var media = mediaElements[i];
-            if (media.src && media.src.length > 0) {
-              // Check if the source is from a known DRM domain
-              // This is a heuristic - the real detection is via requestMediaKeySystemAccess
-            }
-          }
-        }
-
-        // Run check after a delay
-        setTimeout(checkForEncryptedMedia, 1000);
-
-        console.log('[Ultralight] EME/DRM detection installed');
       })())JS";
       caller->EvaluateScript(emeDetectionScript, nullptr);
     }
@@ -1313,23 +1282,60 @@ JSValue Tab::OnQuickInspectorGetInfo(const JSObject &obj, const JSArgs &args)
   return JSValue(String(json.c_str()));
 }
 
+void Tab::InstallNetworkMonitor(View *target_view)
+{
+  if (!target_view)
+    return;
+  RefPtr<JSContext> ctx = target_view->LockJSContext();
+  SetJSContext(ctx->ctx());
+  JSObject global = JSGlobalObject();
+  global["NativeNetworkEvent"] = BindJSCallback(&Tab::OnNetworkEvent);
+  const char *netPatch = R"JS((function(){
+    if (window.__ul_net_patched) return; window.__ul_net_patched = true;
+    function now(){ return Date.now(); }
+    function report(o){ try{ if(window.NativeNetworkEvent) window.NativeNetworkEvent(JSON.stringify(o)); }catch(e){} }
+    var ofetch = window.fetch;
+    if (ofetch) {
+      window.fetch = function(input, init){
+        var start = now();
+        var url = (typeof input==='string') ? input : ((input && input.url) || '');
+        return ofetch.apply(this, arguments).then(function(resp){
+          try{ report({type:'fetch', url:url, status: resp.status, ok: !!resp.ok, time: now()-start}); }catch(e){}
+          return resp; });
+      };
+    }
+    var xo = XMLHttpRequest.prototype.open, xs = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(method, url){ this.__ul = {m:method,u:url,s:0}; return xo.apply(this, arguments); };
+    XMLHttpRequest.prototype.send = function(){
+      var self=this; self.__ul.s = now();
+      self.addEventListener('loadend', function(){ try{ report({type:'xhr', url:(self.__ul && self.__ul.u)||'', status:self.status, time: now()-self.__ul.s}); }catch(e){} });
+      return xs.apply(this, arguments);
+    };
+  })())JS";
+  target_view->EvaluateScript(netPatch, nullptr);
+}
+
 // ---- Events forwarded to Quick Inspector ----
 void Tab::OnNetworkEvent(const JSObject &obj, const JSArgs &args)
 {
   if (args.size() < 1)
     return;
 
-  // Parse the network event payload for DRM license detection
-  if (ui_ && ui_->settings_.drm_license_detection)
-  {
-    ultralight::String payload = args[0];
-    auto u = payload.utf8();
-    std::string s = u.data() ? u.data() : "{}";
+  const bool check_drm = (ui_ && ui_->settings_.enable_drm_webview && ui_->settings_.drm_license_detection);
+  const bool forward_qi = (inspector_overlay_ && !inspector_overlay_->is_hidden() && inspector_overlay_->view());
+  if (!check_drm && !forward_qi)
+    return;
 
-    // Check for DRM license URLs in the request
-    // Widevine license URLs typically contain "license", "widevine", "cenc", "playready"
+  ultralight::String payload = args[0];
+  auto u = payload.utf8();
+  std::string s = u.data() ? u.data() : "{}";
+
+  // Parse the network event payload for DRM license detection
+  if (check_drm)
+  {
     std::string lower = s;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
     if (lower.find("license") != std::string::npos &&
         (lower.find("widevine") != std::string::npos ||
@@ -1337,36 +1343,35 @@ void Tab::OnNetworkEvent(const JSObject &obj, const JSArgs &args)
          lower.find("cenc") != std::string::npos ||
          lower.find("clearkey") != std::string::npos))
     {
-      // Extract URL from payload (simple JSON parsing)
       size_t url_pos = s.find("\"url\"");
       if (url_pos != std::string::npos)
       {
         size_t colon = s.find(':', url_pos);
-        size_t quote1 = s.find('"', colon);
-        size_t quote2 = s.find('"', quote1 + 1);
-        if (quote1 != std::string::npos && quote2 != std::string::npos && quote2 > quote1)
+        if (colon != std::string::npos)
         {
-          std::string url = s.substr(quote1 + 1, quote2 - quote1 - 1);
-          if (!url.empty())
+          size_t quote1 = s.find('"', colon);
+          size_t quote2 = (quote1 != std::string::npos) ? s.find('"', quote1 + 1) : std::string::npos;
+          if (quote1 != std::string::npos && quote2 != std::string::npos && quote2 > quote1)
           {
-            // Report DRM license request
-            std::string js = "if (window.NativeDrmDetected) window.NativeDrmDetected(" +
-                             util::EscapeJsonString(url) + ", \"license-request\", " + std::to_string(id_) + ");";
-            if (view())
-              view()->EvaluateScript(String(js.c_str()), nullptr);
+            std::string url = s.substr(quote1 + 1, quote2 - quote1 - 1);
+            if (!url.empty())
+            {
+              std::string js = "if (window.NativeDrmDetected) window.NativeDrmDetected(\"" +
+                               util::EscapeJsonString(url) + "\", \"license-request\", " + std::to_string(id_) + ");";
+              if (view())
+                view()->EvaluateScript(String(js.c_str()), nullptr);
+            }
           }
         }
       }
     }
   }
 
-  if (!(inspector_overlay_ && inspector_overlay_->view()))
-    return;
-  ultralight::String payload = args[0];
-  auto u = payload.utf8();
-  std::string s = u.data() ? u.data() : "{}";
-  std::string js = std::string("(function(p){ if(window.__qi && __qi.onNetwork) __qi.onNetwork(p); })(") + s + ")";
-  inspector_overlay_->view()->EvaluateScript(String(js.c_str()), nullptr);
+  if (forward_qi)
+  {
+    std::string js = std::string("(function(p){ if(window.__qi && __qi.onNetwork) __qi.onNetwork(p); })(") + s + ")";
+    inspector_overlay_->view()->EvaluateScript(String(js.c_str()), nullptr);
+  }
 }
 
 void Tab::OnPickerHover(const JSObject &obj, const JSArgs &args)

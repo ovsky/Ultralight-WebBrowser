@@ -5,6 +5,7 @@
 #include <vector>
 #include <string>
 #include <mutex>
+#include <atomic>
 
 // Basic ad/tracker blocker implementing Ultralight's NetworkListener.
 //
@@ -53,13 +54,11 @@ public:
     // Enable/disable blocking at runtime
     void set_enabled(bool enabled)
     {
-        std::lock_guard<std::mutex> lock(mtx_);
-        enabled_ = enabled;
+        enabled_.store(enabled, std::memory_order_relaxed);
     }
     bool enabled() const
     {
-        std::lock_guard<std::mutex> lock(mtx_);
-        return enabled_;
+        return enabled_.load(std::memory_order_relaxed);
     }
 
 private:
@@ -76,19 +75,17 @@ private:
     std::vector<std::string> url_globs_;            // lowercase glob patterns with '*'
 
     mutable std::mutex mtx_;
-    bool enabled_ = true;
-    bool log_blocked_ = false;
-    bool log_all_requests_ = false;  // Debug: log every request
+    std::atomic<bool> enabled_{true};
+    std::atomic<bool> log_blocked_{false};
+    std::atomic<bool> log_all_requests_{false};  // Debug: log every request
 
 public:
     void set_log_blocked(bool v)
     {
-        std::lock_guard<std::mutex> l(mtx_);
-        log_blocked_ = v;
+        log_blocked_.store(v, std::memory_order_relaxed);
     }
     void set_log_all_requests(bool v)
     {
-        std::lock_guard<std::mutex> l(mtx_);
-        log_all_requests_ = v;
+        log_all_requests_.store(v, std::memory_order_relaxed);
     }
 };

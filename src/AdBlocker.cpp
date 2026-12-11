@@ -4,27 +4,11 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <cstdio>
 
 using namespace ultralight;
-
-namespace
-{
-    bool ends_with_dot_or_exact(const std::string &host, const std::string &rule)
-    {
-        // Match exact domain or subdomain ("example.com" matches example.com and a.example.com but not badexample.com)
-        if (host == rule)
-            return true;
-        if (host.size() <= rule.size())
-            return false;
-        // Ensure boundary on the left is a dot
-        size_t pos = host.size() - rule.size();
-        if (host.compare(pos, std::string::npos, rule) == 0 && pos > 0 && host[pos - 1] == '.')
-            return true;
-        return false;
-    }
-}
 
 bool AdBlocker::LoadBlocklist(const std::string &path, bool append)
 {
@@ -128,56 +112,65 @@ void AdBlocker::Clear()
     std::lock_guard<std::mutex> lock(mtx_);
     blocked_hosts_.clear();
     url_substrings_.clear();
+    url_globs_.clear();
 }
 
 bool AdBlocker::OnNetworkRequest(View * /*caller*/, NetworkRequest &request)
 {
-    bool enabled_local = true;
-    bool log_all = false;
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        enabled_local = enabled_;
-        log_all = log_all_requests_;
-    }
+    const bool enabled_local = enabled_.load(std::memory_order_relaxed);
+    const bool log_all = log_all_requests_.load(std::memory_order_relaxed);
+
+    // Fast path: disabled and not logging -> zero allocations, zero locks
+    if (!enabled_local && !log_all)
+        return true;
 
     auto proto = request.urlProtocol().utf8();
-    auto host_ul = request.urlHost();
-    auto url_ul = request.url();
-    auto method = request.httpMethod().utf8();
-    auto host = util::ToLower(std::string(host_ul.utf8().data()));
-    auto url = std::string(url_ul.utf8().data());
+    const char *proto_c = proto.data();
+    const bool is_local_scheme = proto_c &&
+                                 (std::strcmp(proto_c, "file") == 0 ||
+                                  std::strcmp(proto_c, "data") == 0 ||
+                                  std::strcmp(proto_c, "about") == 0);
 
-    // Debug logging of all requests
+    if (!log_all && is_local_scheme)
+        return true;
+
+    auto host_ul = request.urlHost().utf8();
+    std::string host = host_ul.data() ? util::ToLower(std::string(host_ul.data())) : std::string();
+
     if (log_all)
     {
-        std::fprintf(stderr, "[NET] %s %s (host: %s)\n", 
+        auto url_ul = request.url().utf8();
+        auto method = request.httpMethod().utf8();
+        std::fprintf(stderr, "[NET] %s %s (host: %s)\n",
                      method.data() ? method.data() : "GET",
-                     url.c_str(), 
+                     url_ul.data() ? url_ul.data() : "",
                      host.c_str());
+        if (!enabled_local || is_local_scheme)
+            return true;
     }
 
-    // If disabled, allow all traffic.
-    if (!enabled_local)
-        return true;
-    // Always allow file/data schemes and about:blank, etc.
-    if (proto == "file" || proto == "data" || proto == "about")
-        return true;
-
-    auto url_lower = util::ToLower(url);
-
+    const bool log_blk = log_blocked_.load(std::memory_order_relaxed) || log_all;
     {
         std::lock_guard<std::mutex> lock(mtx_);
-        if (!host.empty() && IsBlockedHost(host))
+        if (!host.empty() && !blocked_hosts_.empty() && IsBlockedHost(host))
         {
-            if (log_blocked_ || log_all)
+            if (log_blk)
                 std::fprintf(stderr, "AdBlock: BLOCKED host: %s\n", host.c_str());
             return false; // Block by domain
         }
-        if (!url_lower.empty() && IsBlockedURL(url_lower))
+        if (!url_substrings_.empty() || !url_globs_.empty())
         {
-            if (log_blocked_ || log_all)
-                std::fprintf(stderr, "AdBlock: BLOCKED url: %s\n", url.c_str());
-            return false; // Block by simple substring
+            auto url_ul = request.url().utf8();
+            if (url_ul.data() && url_ul.data()[0] != '\0')
+            {
+                std::string url_lower = util::ToLower(std::string(url_ul.data()));
+                if (IsBlockedURL(url_lower))
+                {
+                    if (log_blk)
+                        std::fprintf(stderr, "AdBlock: BLOCKED url: %s\n", url_ul.data());
+                    return false;
+                }
+            }
         }
     }
 
@@ -213,10 +206,16 @@ void AdBlocker::AddURLGlob(const std::string &pattern_raw)
 
 bool AdBlocker::IsBlockedHost(const std::string &host) const
 {
-    for (const auto &rule : blocked_hosts_)
+    // O(labels) exact + suffix hash lookup instead of O(N) table scan
+    if (blocked_hosts_.find(host) != blocked_hosts_.end())
+        return true;
+
+    size_t dot = host.find('.');
+    while (dot != std::string::npos && dot + 1 < host.size())
     {
-        if (ends_with_dot_or_exact(host, rule))
+        if (blocked_hosts_.find(host.substr(dot + 1)) != blocked_hosts_.end())
             return true;
+        dot = host.find('.', dot + 1);
     }
     return false;
 }

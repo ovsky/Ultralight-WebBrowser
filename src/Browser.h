@@ -10,13 +10,16 @@ class AdBlocker;
 
 using namespace ultralight;
 
-class Browser
+class Browser : public AppListener
 {
 public:
   Browser();
   virtual ~Browser();
 
   virtual void Run();
+
+  // AppListener
+  void OnUpdate() override;
 
 protected:
   RefPtr<App> app_;

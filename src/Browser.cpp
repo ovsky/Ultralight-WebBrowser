@@ -3,7 +3,9 @@
 #include <Ultralight/platform/Platform.h>
 #include <Ultralight/platform/Config.h>
 #include <Ultralight/Renderer.h>
+#include <algorithm>
 #include <memory>
+#include <thread>
 
 #include "AdBlocker.h"
 
@@ -12,14 +14,29 @@
 
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
+#elif defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
 #endif
 
 Browser::Browser()
 {
   Settings settings;
   Config config;
-  config.scroll_timer_delay = 1.0 / 90.0;
+  // Low-memory, high-responsiveness renderer configuration
+  config.scroll_timer_delay = 1.0 / 60.0;
+  config.animation_timer_delay = 1.0 / 60.0;
+  config.recycle_delay = 2.0;
+  config.memory_cache_size = 16 * 1024 * 1024;    // 16 MiB (down from 64 MiB default)
+  config.page_cache_size = 0;                     // Don't retain closed/back pages in RAM
+  config.min_large_heap_size = 8 * 1024 * 1024;   // 8 MiB initial large JS heap (down from 32 MiB)
+  config.min_small_heap_size = 512 * 1024;        // 512 KiB initial small JS heap (down from 1 MiB)
+  config.max_update_time = 1.0 / 200.0;
+  const uint32_t hw_threads = std::thread::hardware_concurrency();
+  config.num_renderer_threads = (hw_threads > 0)
+                                    ? std::min<uint32_t>(std::max<uint32_t>(hw_threads / 2, 2u), 4u)
+                                    : 2u;
   app_ = App::Create(settings, config);
+  app_->set_listener(this);
 
   window_ = Window::Create(app_->main_monitor(), 1100, 760, false,
                             kWindowFlags_Resizable | kWindowFlags_Borderless | kWindowFlags_Maximizable);
@@ -74,14 +91,15 @@ Browser::Browser()
   adblock_->Clear();
   adblock_->LoadBlocklist("assets/data/blocklist.txt", true);
   adblock_->LoadBlocklistsInDirectory("assets/filters");
-  // Enable debug logging to diagnose login issues
-  adblock_->set_log_all_requests(true);
+  adblock_->set_log_all_requests(false);
   ui_ = std::make_unique<UI>(window_, adblock_.get(), adblock_.get());
   window_->set_listener(ui_.get());
 }
 
 Browser::~Browser()
 {
+  if (app_)
+    app_->set_listener(nullptr);
   window_->set_listener(nullptr);
 
   ui_.reset();
@@ -94,6 +112,20 @@ Browser::~Browser()
     class_bg_brush_ = nullptr;
   }
 #endif
+}
+
+void Browser::OnUpdate()
+{
+  if (ui_ && ui_->ConsumeMemoryPurgeRequest())
+  {
+    if (app_ && app_->renderer())
+      app_->renderer()->PurgeMemory();
+#if defined(_WIN32)
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+#elif defined(__linux__) && defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+  }
 }
 
 void Browser::Run()
